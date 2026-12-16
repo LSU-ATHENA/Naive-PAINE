@@ -1,258 +1,184 @@
-# Naïve PAINE: Lightweight Text-to-Image Generation Improvement with Prompt Evaluation
+# Naïve PAINE: improvement branch
 
-<div align="center">
+A diffusion model gives a different image for every initial noise, and some noises work better than others.
+PAINE predicts how good an image will be **before** it is generated, from the prompt and the initial noise alone.
+We can then score 100 noises, keep the best one, and run the diffusion model only once.
 
-[![arXiv](https://img.shields.io/badge/arXiv-2603.12506-b31b1b.svg)](https://arxiv.org/abs/2603.12506)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Huggingface-Model-green)](https://huggingface.co/LSU-ATHENA/PAINE)
+This branch contains the predictor that we are currently working on. The code of the paper
+([arXiv:2603.12506](https://arxiv.org/abs/2603.12506)) is on the `main` branch.
 
-</div>
+## How the predictor works
 
-## Overview
+```
+predicted score = average score of the prompt + difference made by the noise
+```
 
-![paine-1](assets/paine-1.png)
-Text-to-Image (T2I) generation is primarily driven by Diffusion Models (DM) which rely on random Gaussian noise. Thus, like playing the slots at a casino, a DM will produce different results given the same user-defined inputs. This imposes a gambler's burden: To perform multiple generation cycles to obtain a satisfactory result. However, even though DMs use stochastic sampling to seed generation, the distribution of generated content quality highly depends on the prompt and the generative ability of a DM with respect to it. To account for this, we propose Naïve PAINE for improving the generative quality of Diffusion Models by leveraging T2I preference benchmarks. We directly predict the numerical quality of an image from the initial noise and given prompt. Naïve PAINE then selects a handful of quality noises and forwards them to the DM for generation. Further, Naïve PAINE provides feedback on the DM generative quality given the prompt and is lightweight enough to seamlessly fit into existing DM pipelines. Experimental results demonstrate that Naïve PAINE outperforms existing approaches on several prompt corpus benchmarks.
+| Part | Input | What it learns |
+|---|---|---|
+| Prompt encoder | text vector | the average score of the images of a prompt |
+| Noise encoder | noise and encoded text | how much better or worse a noise is than the average noise of that prompt |
 
-We evaluate on four text-to-image diffusion models: Stable Diffusion XL, DreamShaper-XL-v2-Turbo, Hunyuan-DiT, and PixArt-Sigma.
+**Text vector.** Three vectors are normalized separately and joined:
 
-## Getting Started
+1. the diffusion model's own text encoder (CLIP end tokens for SDXL and DreamShaper, averaged T5 tokens for
+   Hunyuan-DiT and PixArt-Sigma),
+2. the text encoder of HPSv2.1,
+3. the text encoder of PickScore.
 
-### Prerequisites
+**Noise.** Each 4 × 128 × 128 noise is averaged over a 4 × 4 grid, which leaves 64 numbers.
 
-- Python 3.10+
+**Training.** The prompt encoder is trained first. It is then frozen, and the noise encoder is trained on top of it.
+Both use the same loss, `2 × MAE + 2 × pairwise`, where the pairwise term compares the errors of every two items.
 
-### Installation
+When noises are compared for one prompt, the prompt average is the same for all of them. Only the noise encoder
+decides which noise is chosen.
 
-Clone this repository and install dependencies:
+## Files
+
+```
+config.py                     diffusion model settings and the list of rewards
+
+model/
+  prompt_encoder.py           average score of a prompt
+  noise_encoder.py            noise pooling and the effect of each noise
+  paine.py                    the full predictor
+  text_vectors.py             the three text vectors
+
+training/
+  prepare_features.py         step 1: dataset -> one feature file per diffusion model
+  dataset.py                  loads a feature file
+  metrics.py                  loss and evaluation metrics
+  train.py                    step 2: trains the predictors
+  summarize.py                step 3: table over all seeds
+
+inference/
+  diffusion.py                loads the diffusion models and generates images
+  noise_selection.py          draws the noises and picks the best one
+  generate.py                 one prompt, with and without PAINE
+  eval_prompts.py             the 400 evaluation prompts
+  scorer.py                   PickScore, HPSv2.1 and ImageReward
+  evaluate.py                 best-of-100 evaluation
+  summarize.py                evaluation tables
+
+Dataset/                      prompt files for the evaluation
+```
+
+## Installation
 
 ```bash
-git clone https://github.com/LSU-ATHENA/noise_optim.git
-cd paine
+git clone -b improvement https://github.com/LSU-ATHENA/Naive-PAINE.git
+cd Naive-PAINE
 conda create -n paine python=3.10
 conda activate paine
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
-pip install diffusers transformers accelerate sentencepiece safetensors beautifulsoup4
-pip install -r requirements.txt
+pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu130
+pip install --no-deps -r requirements.txt
 ```
 
-> **Note:** `torchsort` is required for the differentiable SRCC loss used during predictor training. It is not needed for inference only. See [torchsort](https://github.com/teddykoker/torchsort) for installation details.
+`--no-deps` is needed because ImageReward and HPSv2 ask for old versions of some packages.
 
+The `hpsv2` package does not include its vocabulary file. CLIP uses the same file, so copy it from there:
 
-## Dataset
-
-### Overview
-
-The training dataset consists of `(prompt, noise, score)` tuples. For each prompt, we generate multiple images using different initial noises and score each image with [PickScore](https://github.com/yuvalkirstain/PickScore). The predictor learns to predict the PickScore from the prompt encoding and the noise tensor alone.
-
-- **Prompts**: 5,000 random prompts sampled from Pick-a-Pic training set
-- **Noises per prompt**: 20
-
-### Data Format
-
-Each model's dataset directory contains:
-```
-data/generated/<model_name>/
-├── metadata.jsonl        # prompt, seed, scores per sample
-├── embeds/               # pre-computed text embeddings (.pt)
-└── noise/                # initial noise tensors (.pt)
-```
-
-### Generate Your Own Dataset
-
-Run the data generation script for each diffusion model from the `gen_dataset/` directory:
-
-**Stable Diffusion XL**
 ```bash
-cd gen_dataset
-python run_sdxl.py \
-    --n-prompts 5000 \
-    --images-per-prompt 20 \
-    --save-dir data/generated/sdxl_1024 \
-    --seed 42
+SITE=$(python -c "import site; print(site.getsitepackages()[0])")
+cp "$SITE/clip/bpe_simple_vocab_16e6.txt.gz" "$SITE/hpsv2/src/open_clip/"
 ```
 
-**DreamShaper-XL-v2-Turbo**
-```bash
-cd gen_dataset
-python run_dreamshaper.py \
-    --n-prompts 5000 \
-    --images-per-prompt 20 \
-    --save-dir data/generated/dreamshaper_xl_turbo \
-    --seed 42
-```
+The diffusion models and reward models are downloaded from Hugging Face on first use.
 
-**Hunyuan-DiT**
-```bash
-cd gen_dataset
-python run_hunyuan.py \
-    --n-prompts 5000 \
-    --images-per-prompt 20 \
-    --save-dir data/generated/hunyuan_dit_1024 \
-    --seed 42
-```
-
-**PixArt-Sigma**
-```bash
-cd gen_dataset
-python run_pixart_sigma.py \
-    --n-prompts 5000 \
-    --images-per-prompt 20 \
-    --save-dir data/generated/pixart_sigma_1024 \
-    --seed 42
-```
-
-**SANA-Sprint**
-```bash
-cd gen_dataset
-python run_sana_sprint.py \
-    --n-prompts 5000 \
-    --images-per-prompt 20 \
-    --save-dir data/generated/sana_sprint_1024 \
-    --seed 42
-```
-
-
-#### Data Generation Arguments
-
-| Argument | Description |
-|----------|-------------|
-| `--n-prompts` | Number of prompts to sample |
-| `--images-per-prompt` | Number of images (noises) per prompt |
-| `--metrics` | Subset of metrics: `hpsv2 image_reward pick_score hpsv3` |
+Run all commands below from the root of the repository.
 
 ## Training
 
-### Quick Start
+### Dataset
 
-```bash
-python -m predictor.training.train \
-    --model_type sdxl \
-    --data_dir data/generated/sdxl_1024 \
-    --k_prompts 12 \
-    --epochs 100 \
-    --exp_name sdxl
+The dataset has 5,000 prompts (4,000 train, 500 validation, 500 test). Every diffusion model generated 20 images per
+prompt, and every image was scored by the three reward models. It is not part of this repository. The code expects:
+
+```
+<dataset>/
+  hpm_prompts_5k/
+    prompts_5k.json           list of {"prompt": ...}, ordered by prompt id
+    splits.json               train_prompt_ids, val_prompt_ids, test_prompt_ids
+  hpm/<dm>/
+    metadata.jsonl            one line per image: prompt_id, sample_idx, prompt, noise_seed,
+                              pick_score, hpsv2, image_reward
+    embeds/p0000.pt ...       text encoder output of the diffusion model, one file per prompt
 ```
 
-### Training Per Model
+`<dm>` is `sdxl`, `dreamshaper`, `hunyuan_dit` or `pixart_sigma`. The images and noises are not needed. The noises are
+drawn again from their seeds.
 
-**Stable Diffusion XL**
+### Step 1: prepare the features
+
 ```bash
-python -m predictor.training.train \
-    --model_type sdxl \
-    --data_dir data/generated/sdxl_1024 \
-    --k_prompts 12 \
-    --epochs 100 \
-    --exp_name sdxl
+python -m training.prepare_features --dataset <dataset> --out features
 ```
 
-**DreamShaper-XL-v2-Turbo**
+### Step 2: train
+
 ```bash
-python -m predictor.training.train \
-    --model_type dreamshaper \
-    --data_dir data/generated/dreamshaper_xl_turbo \
-    --k_prompts 12 \
-    --epochs 100 \
-    --exp_name dreamshaper
+python -m training.train --dm sdxl --features features --out results
 ```
 
-**Hunyuan-DiT**
+This trains one predictor for each of the three rewards and five seeds (42 to 46). Use `--rewards` and `--seeds` to
+train fewer. Finished runs are skipped, so the same command can be used to continue.
+
+Every run writes to `results/<dm>/<reward>/seed<seed>/`:
+
+| File | Content |
+|---|---|
+| `best.pt` | weights from the best validation epoch, and the settings |
+| `history.json` | train and validation numbers of every epoch, starting with the untrained model |
+| `result.json` | final validation and test results |
+
+### Step 3: collect the results
+
 ```bash
-python -m predictor.training.train \
-    --model_type hunyuan_dit \
-    --data_dir data/generated/hunyuan_dit_1024 \
-    --k_prompts 12 \
-    --epochs 100 \
-    --exp_name hunyuan_dit
+python -m training.summarize --results results
 ```
 
-**PixArt-Sigma**
-```bash
-python -m predictor.training.train \
-    --model_type pixart_sigma \
-    --data_dir data/generated/pixart_sigma_1024 \
-    --text_enc lightattnpool \
-    --k_prompts 12 \
-    --epochs 100 \
-    --exp_name pixart_sigma
-```
+| Metric | Meaning | Better |
+|---|---|---|
+| `mean_mae` | error of the predicted prompt average | lower |
+| `srcc` | rank correlation between predicted and real scores over the 20 noises of a prompt (random = 0) | higher |
+| `srcc_other_prompt` | the same, but with the text of another prompt | compare with `srcc` |
+| `gain` | score of the chosen image minus the prompt average | higher |
+| `best_possible_gain` | `gain` of a perfect predictor | upper limit |
+| `image_mae` | error of the predicted score of each image | lower |
+| `image_mae_prompt_only` | the same error without the noise encoder | compare with `image_mae` |
 
-**SANA-Sprint**
-```bash
-python -m predictor.training.train \
-    --model_type sana_sprint \
-    --data_dir data/generated/sana_sprint_1024 \
-    --k_prompts 12 \
-    --epochs 100 \
-    --exp_name sana_sprint
-```
-
-The best checkpoint is saved to `experiments/<exp_name>/best.pth`.
-
-### Training Arguments
-
-| Argument | Default | 
-|----------|---------|
-| `--model_type` | 'sdxl' | 
-| `--noise_enc` | `residualconv` | 
-| `--text_enc` | `attnpool` | 
-| `--target` | `pick_score` | 
-| `--lr` | `1e-4` | 
-| `--weight_decay` | `1e-8` |
-| `--epochs` | `100` |
-| `--loss` | `mae+srcc` | 
-| `--dropout` | `0.3` | 
-| `--k_prompts` | `12` | 
-| `--ndcg_k` | `5` | 
+HPSv2 scores are multiplied by 100.
 
 ## Inference
 
-### Running Inference
+### One prompt
 
-**Stable Diffusion XL**
 ```bash
-python paine_inference.py \
-    --pipeline sdxl \
-    --pretrained-path ckpt/sdxl.pth \
-    --prompt "a photograph of an astronaut riding a horse"
+python -m inference.generate \
+    --dm sdxl \
+    --reward pick_score \
+    --checkpoint results/sdxl/pick_score/seed42/best.pt \
+    --prompt "A curious cat exploring a haunted mansion"
 ```
 
-**Hunyuan-DiT**
+This saves two images in `samples/`: `standard.png` uses the first noise, and `paine.png` uses the best of 100 noises
+according to the predictor.
+
+### Evaluation on 400 prompts
+
+The evaluation uses the first 100 prompts of Pick-a-Pic, all 200 prompts of DrawBench and the first 100 prompts of
+HPDv2. For each prompt it picks a noise with each of the three predictors, generates the images, and scores them with
+all three reward models.
+
 ```bash
-python paine_inference.py \
-    --pipeline hunyuan_dit \
-    --pretrained-path ckpt/hunyuan_dit.pth \
-    --prompt "a photograph of an astronaut riding a horse"
+python -m inference.evaluate --dm sdxl --results results --seed 42 --out evaluation
+python -m inference.summarize --evaluation evaluation
 ```
 
-Output is saved to the `--output-dir` directory. Inference steps and guidance scale are automatically set per model:
+Add `--limit 3` for a quick test. To use several GPUs, start one process per GPU with the same `--num_shards` and a
+different `--shard`, for example `--num_shards 2 --shard 0` and `--num_shards 2 --shard 1`. Finished prompts are
+skipped when the command is started again.
 
-| Model | Steps | Guidance Scale |
-|-------|-------|----------------|
-| SDXL | 50 | 5.5 |
-| Hunyuan-DiT | 50 | 5.0 |
+## License
 
-### Inference Arguments
-
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `--pipeline` | `sdxl` | Diffusion model: `sdxl` or `hunyuan_dit` |
-| `--prompt` | *required* | Text prompt for image generation |
-| `--pretrained-path` | *required* | Path to PAINE checkpoint |
-| `--N` | `100` | Number of candidate noises to sample |
-| `--B` | `1` | Number of top noises to select for generation |
-| `--seed` | `0` | Random seed |
-| `--output-dir` | `output` | Output directory for generated images |
-
-
-## Citation
-
-If you find this work useful in your research, please consider citing our paper:
-
-```bibtex
-@article{kim2026naive,
-  title={Na\"{i}ve PAINE: Lightweight Text-to-Image Generation Improvement with Prompt Evaluation},
-  author={Kim, Joong Ho and Thai, Nicholas and Dip, Souhardya Saha and Lao, Dong and Mills, Keith G.},
-  journal={arXiv preprint arXiv:2603.12506},
-  year={2026}
-}
-```
-
+MIT, see [LICENSE](LICENSE).
