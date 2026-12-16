@@ -30,6 +30,9 @@ predicted score = average score of the prompt + difference made by the noise
 **Training.** The prompt encoder is trained first. It is then frozen, and the noise encoder is trained on top of it.
 Both use the same loss, `2 × MAE + 2 × pairwise`, where the pairwise term compares the errors of every two items.
 
+**Drop token (optional, off by default).** The prompt encoder can also read all tokens of the diffusion model's text
+encoder and hide a part of them during training. See [Optional: drop token](#optional-drop-token).
+
 When noises are compared for one prompt, the prompt average is the same for all of them. Only the noise encoder
 decides which noise is chosen.
 
@@ -40,12 +43,15 @@ config.py                     diffusion model settings and the list of rewards
 
 model/
   prompt_encoder.py           average score of a prompt
+  token_prompt_encoder.py     optional: the same, but reads all tokens
+  drop_token.py               optional: three ways to hide a part of the tokens
   noise_encoder.py            noise pooling and the effect of each noise
   paine.py                    the full predictor
   text_vectors.py             the three text vectors
 
 training/
   prepare_features.py         step 1: dataset -> one feature file per diffusion model
+  prepare_tokens.py           optional: saves all tokens for drop token
   dataset.py                  loads a feature file
   metrics.py                  loss and evaluation metrics
   train.py                    step 2: trains the predictors
@@ -148,6 +154,35 @@ python -m training.summarize --results results
 | `image_mae_prompt_only` | the same error without the noise encoder | compare with `image_mae` |
 
 HPSv2 scores are multiplied by 100.
+
+### Optional: drop token
+
+Save all tokens once. This needs the feature files from step 1.
+
+```bash
+python -m training.prepare_tokens --dataset <dataset> --out features --dms sdxl
+```
+
+Then change `TOKEN_SETTINGS` in `config.py` and train into a new folder:
+
+```python
+TOKEN_SETTINGS = dict(drop_mode="token", drop_rate=0.3)
+```
+
+```bash
+python -m training.train --dm sdxl --features features --out results_drop_token
+```
+
+| `drop_mode` | What is hidden during training |
+|---|---|
+| `None` | nothing, all tokens are used |
+| `"token"` | whole tokens, the same ones for both text encoders of SDXL and DreamShaper |
+| `"encoder"` | whole tokens, chosen separately for each text encoder |
+| `"element"` | single numbers inside the token vectors |
+
+Only the diffusion model's tokens are hidden, never the HPSv2.1 and PickScore vectors. Hunyuan-DiT and PixArt-Sigma
+use one text encoder here, so `"token"` and `"encoder"` are the same for them. Predictors trained this way can be
+compared with `training.summarize`, but they cannot be used for image generation yet.
 
 ## Inference
 

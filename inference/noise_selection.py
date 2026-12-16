@@ -21,6 +21,9 @@ def load_predictor(checkpoint_path, dm, reward, device):
     if config["dm"] != dm or config["reward"] != reward:
         raise ValueError(f"{checkpoint_path} was trained for {config['dm']} and {config['reward']}")
 
+    if config.get("token_settings") is not None:
+        raise ValueError(f"{checkpoint_path} reads all tokens. Image generation only supports the text vector.")
+
     predictor = PAINE(config["text_dim"])
     predictor.load_state_dict(checkpoint["model"])
     return predictor.eval().to(device)

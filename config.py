@@ -40,3 +40,9 @@ REWARDS = ["pick_score", "hpsv2", "image_reward"]
 
 # Shape of one initial noise for a 1024x1024 image. It is the same for all four diffusion models.
 NOISE_SHAPE = (4, 128, 128)
+
+# None: the predictor reads one summary vector per prompt. This is the version we use.
+# To read all tokens instead, with or without drop token, use for example:
+#     TOKEN_SETTINGS = dict(drop_mode="token", drop_rate=0.3)
+# drop_mode is None, "token", "encoder" or "element". See model/token_prompt_encoder.py.
+TOKEN_SETTINGS = None

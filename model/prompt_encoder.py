@@ -9,8 +9,7 @@ class PromptEncoder(nn.Module):
         super().__init__()
         self.norm = nn.LayerNorm(text_dim)
         self.input_dropout = nn.Dropout(input_dropout)
-        self.gate = nn.Linear(text_dim, hidden_dim)
-        self.value = nn.Linear(text_dim, hidden_dim)
+        self.down = nn.Linear(text_dim, hidden_dim)
         self.dropout = nn.Dropout(dropout)
         self.up = nn.Linear(hidden_dim, text_dim)
         self.readout = nn.Linear(text_dim, 1)
@@ -20,13 +19,12 @@ class PromptEncoder(nn.Module):
         nn.init.zeros_(self.readout.bias)
 
     def encode(self, text):
-        """Returns the text vector after the gated residual block. The noise encoder uses it too."""
+        """Returns the text vector after the residual block. The noise encoder uses it too."""
         text = self.norm(text)
 
-        # Dropout is applied to the gated branch only, so the skip connection keeps the full text vector.
-        dropped_text = self.input_dropout(text)
-        gated = F.silu(self.gate(dropped_text)) * self.value(dropped_text)
-        correction = self.up(self.dropout(gated))
+        # Dropout is applied to the correction only, so the skip connection keeps the full text vector.
+        hidden = F.silu(self.down(self.input_dropout(text)))
+        correction = self.up(self.dropout(hidden))
 
         return text + correction
 

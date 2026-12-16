@@ -6,9 +6,9 @@ from pathlib import Path
 
 import torch
 
-from config import DIFFUSION_MODELS, REWARDS
+from config import DIFFUSION_MODELS, REWARDS, TOKEN_SETTINGS
 from model.paine import PAINE
-from training.dataset import load_splits
+from training.dataset import load_splits, use_all_tokens
 from training.metrics import MAE_WEIGHT, PAIR_WEIGHT, describe, evaluate, pairwise_loss, within_prompt_srcc
 
 PROMPT_SETTINGS = dict(epochs=100, updates_per_epoch=8, lr=3e-4, weight_decay=0.01)
@@ -108,7 +108,7 @@ def train_noise_encoder(model, splits, noise_differences):
     return history, best_epoch
 
 
-def train_predictor(splits, dm, reward, seed, folder):
+def train_predictor(splits, text_dim, token_dims, dm, reward, seed, folder):
     """Trains the predictor of one diffusion model and one reward, then saves it with its results."""
     scores, prompt_means, noise_differences = {}, {}, {}
     for name, split in splits.items():
@@ -119,9 +119,8 @@ def train_predictor(splits, dm, reward, seed, folder):
               f"std between prompts {prompt_means[name].std():.3f}, "
               f"std within a prompt {noise_differences[name].std():.3f}")
 
-    text_dim = splits["train"].text.shape[1]
     torch.manual_seed(seed)
-    model = PAINE(text_dim).to(splits["train"].text.device)
+    model = PAINE(text_dim, token_dims, TOKEN_SETTINGS).to(splits["train"].scores.device)
     model.mean_center.copy_(prompt_means["train"].mean())
     model.mean_scale.copy_(prompt_means["train"].std())
     model.noise_scale.copy_(noise_differences["train"].std())
@@ -136,6 +135,8 @@ def train_predictor(splits, dm, reward, seed, folder):
         reward=reward,
         seed=seed,
         text_dim=text_dim,
+        token_dims=token_dims,
+        token_settings=TOKEN_SETTINGS,
         prompt=PROMPT_SETTINGS,
         noise=NOISE_SETTINGS,
         mae_weight=MAE_WEIGHT,
@@ -170,7 +171,13 @@ def main():
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    splits = load_splits(args.features / f"{args.dm}.pt", device)
+    features_path = args.features / f"{args.dm}.pt"
+    splits = load_splits(features_path, device)
+    text_dim = splits["train"].text.shape[1]
+    token_dims = None
+    if TOKEN_SETTINGS is not None:
+        token_dims = use_all_tokens(splits, features_path, device)
+    print(f"text_dim {text_dim}, token settings {TOKEN_SETTINGS}")
 
     for reward in args.rewards:
         for seed in args.seeds:
@@ -178,7 +185,7 @@ def main():
             if (folder / "result.json").exists():
                 print(f"{folder} is already finished, skipped")
                 continue
-            train_predictor(splits, args.dm, reward, seed, folder)
+            train_predictor(splits, text_dim, token_dims, args.dm, reward, seed, folder)
 
 
 if __name__ == "__main__":
